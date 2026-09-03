@@ -1,6 +1,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export const runtime = "nodejs";
 
+import { executeShopifyOperation } from "@/lib/shopify-admin";
+
 const FALLBACK_ALLOWED_ORIGINS = new Set([
   "https://islandmurphybeds.com",
   "https://www.islandmurphybeds.com",
@@ -11,13 +13,18 @@ const FALLBACK_ALLOWED_ORIGINS = new Set([
   "https://hi70xm-dw.myshopify.com",
 ]);
 
-let cachedAccessToken: string | null = null;
-let cachedAccessTokenExpiresAt = 0;
+const PRICING_SCHEMA_VERSION = "imb-builder-2026-07-v1";
+const HORIZONTAL_SIZE_UPCHARGE_CENTS = 20_000;
+const LIGHTS_UPCHARGE_CENTS = 35_000;
+const DETAILED_DOOR_UPCHARGE_CENTS = 10_000;
+const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
+const RATE_LIMIT_MAX_REQUESTS = 12;
 
 type RequestBody = {
   variantId?: string | number;
   variantID?: string | number;
   quantity?: string | number;
+  pricingSchemaVersion?: string;
   customizationPriceCents?: string | number;
   basePriceCents?: string | number;
   horizontalSizeUpchargeCents?: string | number;
@@ -28,12 +35,76 @@ type RequestBody = {
   paymentStage?: string;
   finalTotalCents?: string | number;
   properties?: Record<string, unknown>;
-  currencyCode?: string;
 };
+
+type VariantPricing = {
+  id: string;
+  price: string;
+  product: {
+    id: string;
+    title: string;
+    handle: string;
+    tags: string[];
+  };
+};
+
+type ProductRules = {
+  collectionKey: "beacon" | "douglas" | "empress";
+  builderMinimalTag: boolean;
+  oneSideProduct: boolean;
+  twoSideProduct: boolean;
+  explicitTagProduct: boolean;
+  minimalBuilder: boolean;
+  tagProduct: boolean;
+  cabinetStepHidden: boolean;
+  legacyTagTwoSide: boolean;
+  bothSideCabinetMode: boolean;
+};
+
+type RateLimitEntry = { count: number; resetAt: number };
+
+declare global {
+  // eslint-disable-next-line no-var
+  var __imbDepositRateLimit: Map<string, RateLimitEntry> | undefined;
+}
+
+function getRateLimitStore() {
+  if (!globalThis.__imbDepositRateLimit) {
+    globalThis.__imbDepositRateLimit = new Map<string, RateLimitEntry>();
+  }
+  return globalThis.__imbDepositRateLimit;
+}
+
+function requestIp(req: Request) {
+  const forwarded = req.headers.get("x-forwarded-for") || "";
+  return forwarded.split(",")[0]?.trim() || req.headers.get("x-real-ip") || "unknown";
+}
+
+function checkRateLimit(req: Request) {
+  const store = getRateLimitStore();
+  const key = requestIp(req);
+  const now = Date.now();
+  const current = store.get(key);
+
+  if (!current || current.resetAt <= now) {
+    store.set(key, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    return { ok: true as const };
+  }
+
+  if (current.count >= RATE_LIMIT_MAX_REQUESTS) {
+    return {
+      ok: false as const,
+      retryAfterSeconds: Math.max(1, Math.ceil((current.resetAt - now) / 1000)),
+    };
+  }
+
+  current.count += 1;
+  store.set(key, current);
+  return { ok: true as const };
+}
 
 function getAllowedOrigins() {
   const csv = process.env.ALLOWED_ORIGINS_CSV?.trim();
-
   if (!csv) return FALLBACK_ALLOWED_ORIGINS;
 
   const values = csv
@@ -46,59 +117,50 @@ function getAllowedOrigins() {
 
 function corsHeaders(origin: string | null) {
   const headers = new Headers();
-  const allowedOrigins = getAllowedOrigins();
 
-  if (origin && allowedOrigins.has(origin)) {
+  if (origin && getAllowedOrigins().has(origin)) {
     headers.set("Access-Control-Allow-Origin", origin);
   }
 
   headers.set("Access-Control-Allow-Methods", "POST, OPTIONS");
   headers.set("Access-Control-Allow-Headers", "Content-Type");
   headers.set("Access-Control-Max-Age", "86400");
+  headers.set("Cache-Control", "no-store");
+  headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Vary", "Origin");
-
   return headers;
 }
 
-function jsonWithCors(req: Request, payload: unknown, status = 200) {
+function jsonWithCors(
+  req: Request,
+  payload: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>
+) {
   const headers = corsHeaders(req.headers.get("origin"));
   headers.set("Content-Type", "application/json");
+  Object.entries(extraHeaders || {}).forEach(([key, value]) => headers.set(key, value));
   return new Response(JSON.stringify(payload), { status, headers });
 }
 
-function sanitizeStoreDomain(domain?: string) {
-  if (!domain) return "";
-  return domain
-    .trim()
-    .replace(/^https?:\/\//i, "")
-    .replace(/\/+$/, "");
-}
-
 function toPositiveInt(value: unknown, fallback = 1) {
-  const numberValue = Number(value);
-  if (!Number.isFinite(numberValue)) return fallback;
-  const integerValue = Math.floor(numberValue);
-  return integerValue > 0 ? integerValue : fallback;
+  const parsed = Math.floor(Number(value));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 function toOptionalPositiveInt(value: unknown) {
-  const numberValue = Number(value);
-  if (!Number.isFinite(numberValue)) return 0;
-  const integerValue = Math.floor(numberValue);
-  return integerValue > 0 ? integerValue : 0;
+  const parsed = Math.floor(Number(value));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
-function toNonNegativeInt(value: unknown, fallback = 0) {
-  const numberValue = Number(value);
-  if (!Number.isFinite(numberValue)) return fallback;
-  const integerValue = Math.floor(numberValue);
-  return integerValue >= 0 ? integerValue : fallback;
+function toInteger(value: unknown, fallback = 0) {
+  const parsed = Math.round(Number(value));
+  return Number.isFinite(parsed) ? parsed : fallback;
 }
 
 function stringifyPropertyValue(value: unknown) {
   if (value === null || value === undefined) return "";
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (["string", "number", "boolean"].includes(typeof value)) return String(value);
 
   try {
     return JSON.stringify(value);
@@ -107,12 +169,29 @@ function stringifyPropertyValue(value: unknown) {
   }
 }
 
+function propertyValue(properties: Record<string, unknown>, key: string) {
+  return stringifyPropertyValue(properties[key]).trim();
+}
+
+function normalize(value: unknown) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[“”]/g, '"')
+    .replace(/[’]/g, "'")
+    .replace(/\s+/g, " ");
+}
+
+function hasTag(tagsText: string, values: string[]) {
+  return values.some((value) => tagsText.includes(value));
+}
+
 function formatVariantGid(id: string | number) {
-  const stringValue = String(id).trim();
-  if (!stringValue) return "";
-  return stringValue.startsWith("gid://shopify/ProductVariant/")
-    ? stringValue
-    : `gid://shopify/ProductVariant/${stringValue}`;
+  const raw = String(id).trim();
+  if (!raw) return "";
+  return raw.startsWith("gid://shopify/ProductVariant/")
+    ? raw
+    : `gid://shopify/ProductVariant/${raw}`;
 }
 
 function getCustomAttributes(properties: Record<string, unknown> = {}) {
@@ -122,176 +201,364 @@ function getCustomAttributes(properties: Record<string, unknown> = {}) {
   }));
 }
 
+function getCheckoutCustomAttributes(params: {
+  properties: Record<string, unknown>;
+  fullOrderTotalCents: number;
+  depositAmountCents: number;
+  remainingBalanceCents: number;
+  currencyCode: string;
+}) {
+  const { properties, fullOrderTotalCents, depositAmountCents, remainingBalanceCents, currencyCode } = params;
+
+  const rows: Array<[string, string]> = [
+    ["PAYMENT PLAN", "50% deposit due today; remaining 50% due after professional installation"],
+    ["FULL ORDER TOTAL", formatMoney(fullOrderTotalCents, currencyCode)],
+    ["DUE TODAY — 50% DEPOSIT", formatMoney(depositAmountCents, currencyCode)],
+    ["REMAINING 50% — DUE AFTER PROFESSIONAL INSTALLATION", formatMoney(remainingBalanceCents, currencyCode)],
+    ["NEXT STEP", "After professional installation is completed, our team will contact you to collect the remaining 50%. No automatic charge will be made."],
+  ];
+
+  const configurationKeys = [
+    "Orientation",
+    "Size",
+    "Finish",
+    "Stain",
+    "Benjamin Moore Paint Colour",
+    "Cabinet Size",
+    "Left Cabinet",
+    "Right Cabinet",
+    "Crown",
+    "Lights",
+    "Door Style",
+    "Mattress",
+    "Customization Breakdown",
+  ];
+
+  for (const key of configurationKeys) {
+    const value = propertyValue(properties, key);
+    if (value) rows.push([key, value]);
+  }
+
+  return rows.map(([key, value]) => ({ key, value }));
+}
+
 function moneyFromCents(cents: number, currencyCode: string) {
+  return { amount: (cents / 100).toFixed(2), currencyCode };
+}
+
+function formatMoney(cents: number, currencyCode: string) {
+  return `${(cents / 100).toFixed(2)} ${currencyCode}`;
+}
+
+function decimalMoneyToCents(value: unknown) {
+  const amount = Number(value);
+  if (!Number.isFinite(amount) || amount < 0) {
+    throw new Error("Shopify returned an invalid variant price");
+  }
+  return Math.round(amount * 100);
+}
+
+function deriveProductRules(variant: VariantPricing): ProductRules {
+  const title = normalize(variant.product.title);
+  const handle = normalize(variant.product.handle);
+  const tagsText = normalize((variant.product.tags || []).join(","));
+
+  let collectionKey: ProductRules["collectionKey"] = "empress";
+  if (title.includes("beacon") || handle.includes("beacon") || tagsText.includes("beacon")) {
+    collectionKey = "beacon";
+  } else if (
+    title.includes("douglas") ||
+    handle.includes("douglas") ||
+    tagsText.includes("douglas")
+  ) {
+    collectionKey = "douglas";
+  }
+
+  const builderMinimalTag = hasTag(tagsText, [
+    "builder_minimal",
+    "builder-minimal",
+    "builder minimal",
+  ]);
+  const oneSideProduct = hasTag(tagsText, ["one_side", "one-side", "one side"]);
+  const twoSideProduct = hasTag(tagsText, ["two_side", "two-side", "two side"]);
+  const explicitTagProduct = hasTag(tagsText, [
+    "tag_product",
+    "tag-product",
+    "tag product",
+  ]);
+  const minimalBuilder = builderMinimalTag || oneSideProduct || twoSideProduct;
+  const tagProduct = minimalBuilder || explicitTagProduct;
+  const cabinetStepHidden = builderMinimalTag && !oneSideProduct && !twoSideProduct;
+  const legacyTagTwoSide = explicitTagProduct && !minimalBuilder;
+  const bothSideCabinetMode = !oneSideProduct && (twoSideProduct || legacyTagTwoSide);
+
   return {
-    amount: (cents / 100).toFixed(2),
-    currencyCode,
+    collectionKey,
+    builderMinimalTag,
+    oneSideProduct,
+    twoSideProduct,
+    explicitTagProduct,
+    minimalBuilder,
+    tagProduct,
+    cabinetStepHidden,
+    legacyTagTwoSide,
+    bothSideCabinetMode,
   };
 }
 
-function hasClientCredentialsConfigured() {
-  return Boolean(process.env.SHOPIFY_CLIENT_ID && process.env.SHOPIFY_CLIENT_SECRET);
-}
-
-function clearCachedAccessToken() {
-  cachedAccessToken = null;
-  cachedAccessTokenExpiresAt = 0;
-}
-
-async function fetchClientCredentialsToken(storeDomain: string) {
-  const clientId = process.env.SHOPIFY_CLIENT_ID;
-  const clientSecret = process.env.SHOPIFY_CLIENT_SECRET;
-
-  if (!clientId || !clientSecret) {
-    throw new Error("Missing SHOPIFY_CLIENT_ID or SHOPIFY_CLIENT_SECRET");
+function cabinetPriceTable(collectionKey: ProductRules["collectionKey"]) {
+  if (collectionKey === "empress") {
+    return {
+      "15": { none: 0, "no door": 129_500, "base door": 139_500, "two drawers": 159_500, "3 drawers": 179_500 },
+      "22": { none: 0, "no door": 139_500, "base door": 159_500, "two drawers": 179_500, "3 drawers": 199_500 },
+    };
   }
 
-  const tokenUrl = `https://${storeDomain}/admin/oauth/access_token`;
-  const body = new URLSearchParams();
-  body.set("grant_type", "client_credentials");
-  body.set("client_id", clientId);
-  body.set("client_secret", clientSecret);
+  return {
+    "15": { none: 0, "no door": 79_500, "base door": 89_500, "two drawers": 109_500, "3 drawers": 119_500 },
+    "22": { none: 0, "no door": 89_500, "base door": 99_500, "two drawers": 119_500, "3 drawers": 129_500 },
+  };
+}
 
-  const response = await fetch(tokenUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      Accept: "application/json",
-    },
-    body: body.toString(),
+function cabinetOptionPrice(
+  rawName: string,
+  size: "15" | "22",
+  side: "left" | "right",
+  rules: ProductRules
+) {
+  const name = normalize(rawName);
+  const emptyValues = new Set(["", "not selected", "not applicable", "none"]);
+
+  if (rules.cabinetStepHidden) {
+    if (!emptyValues.has(name)) throw new Error("Cabinets are not available for this product");
+    return 0;
+  }
+
+  if (emptyValues.has(name)) return 0;
+
+  const aliases: Record<string, "no door" | "base door" | "two drawers" | "3 drawers"> = {
+    "no door": "no door",
+    "base door": "base door",
+    "two drawers": "two drawers",
+    "3 drawers": "3 drawers",
+    "three drawers": "3 drawers",
+  };
+  const option = aliases[name];
+  if (!option) throw new Error(`Unsupported ${side} cabinet option`);
+  return cabinetPriceTable(rules.collectionKey)[size][option];
+}
+
+function calculateServerPrice(params: {
+  basePriceCents: number;
+  properties: Record<string, unknown>;
+  rules: ProductRules;
+}) {
+  const { basePriceCents, properties, rules } = params;
+  const orientationRaw = normalize(propertyValue(properties, "Orientation") || "Vertical");
+  const orientation = orientationRaw === "horizontal" ? "horizontal" : "vertical";
+
+  if (rules.minimalBuilder && orientation !== "vertical") {
+    throw new Error("This product only supports vertical orientation");
+  }
+
+  const horizontalSizeUpchargeCents =
+    orientation === "horizontal" && !rules.minimalBuilder
+      ? HORIZONTAL_SIZE_UPCHARGE_CENTS
+      : 0;
+
+  const cabinetSizeRaw = normalize(propertyValue(properties, "Cabinet Size"));
+  const cabinetSize: "15" | "22" = rules.tagProduct
+    ? "15"
+    : cabinetSizeRaw.startsWith("22")
+      ? "22"
+      : "15";
+
+  let cabinetTotalCents = 0;
+  if (orientation !== "horizontal" && !rules.cabinetStepHidden) {
+    const leftCabinet = normalize(propertyValue(properties, "Left Cabinet"));
+    const rightCabinet = normalize(propertyValue(properties, "Right Cabinet"));
+    const cabinetEmpty = (value: string) =>
+      ["", "not selected", "not applicable", "none"].includes(value);
+
+    if (rules.oneSideProduct) {
+      const leftIncluded =
+        leftCabinet.includes("included side unit") && !leftCabinet.includes("units");
+      const rightIncluded =
+        rightCabinet.includes("included side unit") && !rightCabinet.includes("units");
+      const validOneSide =
+        (leftIncluded && cabinetEmpty(rightCabinet)) ||
+        (rightIncluded && cabinetEmpty(leftCabinet));
+      if (!validOneSide) throw new Error("Included one-side cabinet selection is invalid");
+    } else if (rules.bothSideCabinetMode) {
+      const leftIncluded = leftCabinet.includes("included side units");
+      const rightIncluded = rightCabinet.includes("included side units");
+      if (!leftIncluded || !rightIncluded) {
+        throw new Error("Included two-side cabinet selection is invalid");
+      }
+    } else {
+      cabinetTotalCents += cabinetOptionPrice(
+        propertyValue(properties, "Left Cabinet"),
+        cabinetSize,
+        "left",
+        rules
+      );
+      cabinetTotalCents += cabinetOptionPrice(
+        propertyValue(properties, "Right Cabinet"),
+        cabinetSize,
+        "right",
+        rules
+      );
+    }
+  }
+
+  const finish = normalize(propertyValue(properties, "Finish"));
+  const paintCents =
+    !rules.tagProduct && finish.includes("paint")
+      ? Math.round((basePriceCents + cabinetTotalCents) * 0.05)
+      : 0;
+
+  const crownName = normalize(propertyValue(properties, "Crown"));
+  let crownCents = 0;
+  if (["", "not selected"].includes(crownName)) {
+    throw new Error("A crown option must be selected");
+  }
+  if (crownName === "no crown") {
+    // Current builder rule: No Crown saves $200 for Beacon, Douglas, Empress,
+    // including tag/minimal/Ready-to-Ship products.
+    crownCents = -20_000;
+  } else if (crownName.startsWith("flat 2 1/2")) {
+    // Flat 2 1/2" crown is included for all current collections/build modes.
+    crownCents = 0;
+  } else if (crownName === "bevelled crown") {
+    // Bevelled Crown is available only on normal Douglas / Empress products.
+    if (rules.tagProduct || rules.collectionKey === "beacon") {
+      throw new Error("Bevelled Crown is not available for this product");
+    }
+    crownCents = 0;
+  } else {
+    throw new Error("Unsupported crown option");
+  }
+
+  const lightsName = normalize(propertyValue(properties, "Lights"));
+  let lightsCents = 0;
+  if (lightsName === "led touch lights") lightsCents = LIGHTS_UPCHARGE_CENTS;
+  else if (!["", "not selected", "no lights"].includes(lightsName)) {
+    throw new Error("Unsupported lighting option");
+  }
+
+  const doorName = normalize(propertyValue(properties, "Door Style"));
+  let doorCents = 0;
+
+  if (["", "not selected"].includes(doorName)) {
+    throw new Error("A door style must be selected");
+  }
+
+  if (rules.collectionKey === "beacon") {
+    // Current Beacon rule: Flat Door is the only supported door and is included.
+    // "flat modern" is accepted as a backwards-compatible alias for older cached pages.
+    if (!["flat door", "flat modern"].includes(doorName)) {
+      throw new Error("Unsupported door style");
+    }
+    doorCents = 0;
+  } else if (doorName === "full shaker") {
+    // Douglas / Empress default door is included.
+    doorCents = 0;
+  } else if (["detailed shaker", "detailed full shaker"].includes(doorName)) {
+    // Current UI label is "Detailed Shaker". Keep the old name as an alias so
+    // older product pages/checkouts remain compatible.
+    if (rules.tagProduct) throw new Error("Detailed Shaker is not available for this product");
+    doorCents = DETAILED_DOOR_UPCHARGE_CENTS;
+  } else {
+    throw new Error("Unsupported door style");
+  }
+
+  const mattressName = normalize(propertyValue(properties, "Mattress"));
+  const mattressPrices: Record<string, number> = {
+    "no mattress": -30_000,
+    "siesta mattress": 0,
+    "zeenith mattress": 30_000,
+    "zenith mattress": 30_000,
+    "silverstar mattress": 50_000,
+  };
+  if (!(mattressName in mattressPrices)) {
+    throw new Error("A valid mattress option must be selected");
+  }
+  const mattressCents = mattressPrices[mattressName];
+
+  const customizationPriceCents =
+    horizontalSizeUpchargeCents +
+    cabinetTotalCents +
+    paintCents +
+    crownCents +
+    lightsCents +
+    doorCents +
+    mattressCents;
+
+  const fullOrderTotalCents = basePriceCents + customizationPriceCents;
+  if (fullOrderTotalCents <= 0) throw new Error("Calculated order total is invalid");
+
+  return {
+    orientation,
+    cabinetSize,
+    basePriceCents,
+    horizontalSizeUpchargeCents,
+    cabinetTotalCents,
+    paintCents,
+    crownCents,
+    lightsCents,
+    doorCents,
+    mattressCents,
+    customizationPriceCents,
+    fullOrderTotalCents,
+  };
+}
+
+async function fetchVariantPricing(variantId: string) {
+  const query = `
+    query VariantPricing($id: ID!) {
+      productVariant(id: $id) {
+        id
+        price
+        product {
+          id
+          title
+          handle
+          tags
+        }
+      }
+    }
+  `;
+
+  const operation = await executeShopifyOperation<any>({
+    query,
+    variables: { id: variantId },
+    operationPath: ["productVariant"],
   });
 
-  const raw = await response.text();
-
-  let data: any = null;
-  try {
-    data = JSON.parse(raw);
-  } catch {
-    data = { raw };
-  }
-
-  if (!response.ok || !data?.access_token) {
-    console.error("Token exchange failed:", {
-      status: response.status,
-      body: data,
-    });
-    throw new Error(
-      data?.error_description ||
-        data?.error ||
-        `Token exchange failed with status ${response.status}`
-    );
-  }
-
-  const expiresIn = Number(data.expires_in || 86399);
-  cachedAccessToken = String(data.access_token);
-  cachedAccessTokenExpiresAt = Date.now() + expiresIn * 1000;
-
-  return cachedAccessToken;
-}
-
-async function getShopifyAccessToken(storeDomain: string) {
-  if (hasClientCredentialsConfigured()) {
-    const now = Date.now();
-
-    if (
-      cachedAccessToken &&
-      cachedAccessTokenExpiresAt &&
-      now < cachedAccessTokenExpiresAt - 60_000
-    ) {
-      return {
-        token: cachedAccessToken,
-        authMode: "client_credentials_cached",
-      };
-    }
-
-    const token = await fetchClientCredentialsToken(storeDomain);
-
-    return {
-      token,
-      authMode: "client_credentials_fresh",
-    };
-  }
-
-  const staticToken = process.env.SHOPIFY_ADMIN_ACCESS_TOKEN;
-
-  if (staticToken) {
-    return {
-      token: staticToken,
-      authMode: "static_admin_token",
-    };
-  }
-
-  throw new Error(
-    "Missing Shopify credentials. Provide SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SECRET, or SHOPIFY_ADMIN_ACCESS_TOKEN."
-  );
-}
-
-async function shopifyGraphQLRequest(params: {
-  storeDomain: string;
-  apiVersion: string;
-  query: string;
-  variables?: Record<string, unknown>;
-}) {
-  const { storeDomain, apiVersion, query, variables } = params;
-
-  let { token, authMode } = await getShopifyAccessToken(storeDomain);
-
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const endpoint = `https://${storeDomain}/admin/api/${apiVersion}/graphql.json`;
-
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Shopify-Access-Token": token,
-      },
-      body: JSON.stringify({ query, variables }),
-    });
-
-    const raw = await response.text();
-
-    let json: any = null;
-    try {
-      json = JSON.parse(raw);
-    } catch {
-      json = { raw };
-    }
-
-    if (response.status === 401 && hasClientCredentialsConfigured() && attempt === 0) {
-      console.warn(
-        "Received 401 from Shopify GraphQL. Clearing cached token and retrying once."
-      );
-      clearCachedAccessToken();
-      const refreshed = await getShopifyAccessToken(storeDomain);
-      token = refreshed.token;
-      authMode = refreshed.authMode;
-      continue;
-    }
-
-    return {
-      status: response.status,
-      json,
-      authMode,
-    };
-  }
-
-  throw new Error("Shopify auth retry failed");
+  const variant = operation.operationResult as VariantPricing | null;
+  if (!variant?.id || !variant.product) throw new Error("Selected Shopify variant was not found");
+  return { variant, authMode: operation.authMode };
 }
 
 export async function OPTIONS(req: Request) {
-  return new Response(null, {
-    status: 204,
-    headers: corsHeaders(req.headers.get("origin")),
-  });
+  return new Response(null, { status: 204, headers: corsHeaders(req.headers.get("origin")) });
 }
 
 export async function POST(req: Request) {
   try {
     const origin = req.headers.get("origin");
-    const allowedOrigins = getAllowedOrigins();
-
-    if (origin && !allowedOrigins.has(origin)) {
+    if (origin && !getAllowedOrigins().has(origin)) {
       return jsonWithCors(req, { ok: false, errors: ["Origin not allowed"] }, 403);
+    }
+
+    const rateLimit = checkRateLimit(req);
+    if (!rateLimit.ok) {
+      return jsonWithCors(
+        req,
+        { ok: false, errors: ["Too many checkout attempts. Please try again shortly."] },
+        429,
+        { "Retry-After": String(rateLimit.retryAfterSeconds) }
+      );
     }
 
     let body: RequestBody;
@@ -301,156 +568,110 @@ export async function POST(req: Request) {
       return jsonWithCors(req, { ok: false, errors: ["Invalid JSON body"] }, 400);
     }
 
-    const variantIdRaw = body?.variantId ?? body?.variantID;
-    const quantity = toPositiveInt(body?.quantity, 1);
-    const customizationPriceCents = toNonNegativeInt(body?.customizationPriceCents, 0);
-    const fullOrderTotalCents = toOptionalPositiveInt(body?.fullOrderTotalCents);
-    const depositAmountCents = toOptionalPositiveInt(body?.depositAmountCents);
-    const remainingBalanceCents = toNonNegativeInt(body?.remainingBalanceCents, 0);
-    const requestedCheckoutTotalCents = toOptionalPositiveInt(body?.finalTotalCents);
-    const depositPercentage = toOptionalPositiveInt(body?.depositPercentage);
-    const paymentStage = String(body?.paymentStage || "deposit").trim().toLowerCase();
+    const variantId = formatVariantGid(body.variantId ?? body.variantID ?? "");
+    const quantity = toPositiveInt(body.quantity, 1);
+    const clientBasePriceCents = toOptionalPositiveInt(body.basePriceCents);
+    const clientCustomizationPriceCents = toInteger(body.customizationPriceCents, 0);
+    const clientHorizontalUpchargeCents = toInteger(body.horizontalSizeUpchargeCents, 0);
+    const clientFullOrderTotalCents = toOptionalPositiveInt(body.fullOrderTotalCents);
+    const clientDepositAmountCents = toOptionalPositiveInt(body.depositAmountCents);
+    const clientRemainingBalanceCents = toOptionalPositiveInt(body.remainingBalanceCents);
+    const requestedCheckoutTotalCents = toOptionalPositiveInt(body.finalTotalCents);
+    const depositPercentage = toOptionalPositiveInt(body.depositPercentage);
+    const paymentStage = String(body.paymentStage || "deposit").trim().toLowerCase();
+    const pricingSchemaVersion = String(body.pricingSchemaVersion || "").trim();
     const properties =
-      body?.properties && typeof body.properties === "object" && !Array.isArray(body.properties)
+      body.properties && typeof body.properties === "object" && !Array.isArray(body.properties)
         ? body.properties
         : {};
 
-    const currencyCode = String(process.env.DEFAULT_CURRENCY_CODE || "CAD")
-      .trim()
-      .toUpperCase();
-
-    if (!variantIdRaw) {
-      return jsonWithCors(req, { ok: false, errors: ["variantId is required"] }, 400);
-    }
-
-    const variantId = formatVariantGid(variantIdRaw);
-
-    if (!variantId) {
-      return jsonWithCors(req, { ok: false, errors: ["Invalid variantId"] }, 400);
-    }
-
-    if (paymentStage !== "deposit") {
-      return jsonWithCors(
-        req,
-        { ok: false, errors: ["This endpoint only creates the initial deposit checkout"] },
-        400
-      );
-    }
-
+    if (!variantId) return jsonWithCors(req, { ok: false, errors: ["variantId is required"] }, 400);
     if (quantity !== 1) {
+      return jsonWithCors(req, { ok: false, errors: ["Only quantity 1 is supported"] }, 400);
+    }
+    if (paymentStage !== "deposit" || depositPercentage !== 50) {
       return jsonWithCors(
         req,
-        { ok: false, errors: ["This Murphy Bed checkout only accepts quantity 1"] },
+        { ok: false, errors: ["Only the 50% deposit checkout is supported"] },
         400
       );
     }
+    if (pricingSchemaVersion !== PRICING_SCHEMA_VERSION) {
+      return jsonWithCors(
+        req,
+        { ok: false, errors: ["The product builder is out of date. Please refresh the page."] },
+        409
+      );
+    }
 
-    if (
-      fullOrderTotalCents <= 0 ||
-      depositAmountCents <= 0 ||
-      remainingBalanceCents <= 0 ||
-      depositPercentage !== 50
-    ) {
+    const { variant, authMode } = await fetchVariantPricing(variantId);
+    const rules = deriveProductRules(variant);
+    const verifiedBasePriceCents = decimalMoneyToCents(variant.price);
+    const verified = calculateServerPrice({
+      basePriceCents: verifiedBasePriceCents,
+      properties,
+      rules,
+    });
+
+    const expectedDepositCents = Math.round(verified.fullOrderTotalCents * 0.5);
+    const expectedRemainingCents = verified.fullOrderTotalCents - expectedDepositCents;
+
+    const clientValuesMatch =
+      clientBasePriceCents === verified.basePriceCents &&
+      clientHorizontalUpchargeCents === verified.horizontalSizeUpchargeCents &&
+      clientCustomizationPriceCents === verified.customizationPriceCents &&
+      clientFullOrderTotalCents === verified.fullOrderTotalCents &&
+      clientDepositAmountCents === expectedDepositCents &&
+      clientRemainingBalanceCents === expectedRemainingCents &&
+      requestedCheckoutTotalCents === expectedDepositCents;
+
+    if (!clientValuesMatch) {
       return jsonWithCors(
         req,
         {
           ok: false,
           errors: [
-            "fullOrderTotalCents, depositAmountCents, remainingBalanceCents, and a 50% depositPercentage are required",
+            "The selected configuration price changed or could not be verified. Please refresh and try again.",
           ],
+          verified_full_order_total_cents: verified.fullOrderTotalCents,
+          verified_deposit_amount_cents: expectedDepositCents,
         },
-        400
+        409
       );
     }
 
-    if (requestedCheckoutTotalCents <= 0) {
-      return jsonWithCors(
-        req,
-        { ok: false, errors: ["finalTotalCents must contain the deposit amount"] },
-        400
-      );
-    }
+    const currencyCode = String(process.env.DEFAULT_CURRENCY_CODE || "CAD")
+      .trim()
+      .toUpperCase();
 
-    if (requestedCheckoutTotalCents !== depositAmountCents) {
-      return jsonWithCors(
-        req,
-        { ok: false, errors: ["finalTotalCents must match depositAmountCents"] },
-        400
-      );
-    }
+    const verifiedProperties = {
+      ...properties,
+      "Pricing Verification": "Server verified from Shopify variant and selected options",
+      "Pricing Schema": PRICING_SCHEMA_VERSION,
+      "Full Configured Order Total": formatMoney(verified.fullOrderTotalCents, currencyCode),
+      "50% Deposit Due at Checkout": formatMoney(expectedDepositCents, currencyCode),
+      "Remaining Balance Due After Professional Installation": formatMoney(
+        expectedRemainingCents,
+        currencyCode
+      ),
+      "Payment Status": "Deposit checkout created — payment not yet confirmed",
+      "Balance Collection": "Remaining 50% collected manually after professional installation",
+    };
 
-    if (depositPercentage !== 50) {
-      return jsonWithCors(
-        req,
-        { ok: false, errors: ["Only the configured 50% deposit is accepted"] },
-        400
-      );
-    }
-
-    {
-      const expectedDepositCents = Math.round(fullOrderTotalCents * 0.5);
-      const expectedRemainingCents = fullOrderTotalCents - expectedDepositCents;
-
-      if (requestedCheckoutTotalCents !== expectedDepositCents) {
-        return jsonWithCors(
-          req,
-          {
-            ok: false,
-            errors: ["Deposit amount does not equal 50% of the full order total"],
-          },
-          400
-        );
-      }
-
-      if (remainingBalanceCents !== expectedRemainingCents) {
-        return jsonWithCors(
-          req,
-          {
-            ok: false,
-            errors: ["Remaining balance does not match the full order total"],
-          },
-          400
-        );
-      }
-    }
-
-    const storeDomain = sanitizeStoreDomain(process.env.SHOPIFY_STORE_DOMAIN);
-    const apiVersion = (process.env.SHOPIFY_API_VERSION || "2026-01").trim();
-
-    if (!storeDomain) {
-      return jsonWithCors(req, { ok: false, errors: ["Missing SHOPIFY_STORE_DOMAIN"] }, 500);
-    }
-
-    /*
-     * The complete 50% deposit is applied as a price override on the actual
-     * Shopify variant. This keeps the product/variant attached to the order,
-     * while the checkout subtotal becomes the deposit amount instead of the
-     * catalog price. Do not add a second customization line item here, because
-     * the deposit already includes the base product and every selected option.
-     */
     const lineItems = [
       {
         variantId,
         quantity,
-        priceOverride: moneyFromCents(requestedCheckoutTotalCents, currencyCode),
-        customAttributes: getCustomAttributes(properties),
+        priceOverride: moneyFromCents(expectedDepositCents, currencyCode),
+        customAttributes: getCheckoutCustomAttributes({
+          properties: verifiedProperties,
+          fullOrderTotalCents: verified.fullOrderTotalCents,
+          depositAmountCents: expectedDepositCents,
+          remainingBalanceCents: expectedRemainingCents,
+          currencyCode,
+        }),
       },
     ];
-
-    const noteParts = ["Initial 50% Murphy Bed deposit checkout."];
-    if (fullOrderTotalCents > 0) {
-      noteParts.push(
-        `Full configured total: ${(fullOrderTotalCents / 100).toFixed(2)} ${currencyCode}.`
-      );
-    }
-    noteParts.push(
-      `Deposit due now: ${(requestedCheckoutTotalCents / 100).toFixed(2)} ${currencyCode}.`
-    );
-    if (remainingBalanceCents > 0) {
-      noteParts.push(
-        `Remaining after installation: ${(remainingBalanceCents / 100).toFixed(2)} ${currencyCode}.`
-      );
-    }
 
     const mutation = `
       mutation DraftOrderCreate($input: DraftOrderInput!) {
@@ -458,154 +679,75 @@ export async function POST(req: Request) {
           draftOrder {
             id
             invoiceUrl
-            subtotalPriceSet {
-              presentmentMoney {
-                amount
-                currencyCode
-              }
-            }
-            totalPriceSet {
-              presentmentMoney {
-                amount
-                currencyCode
-              }
-            }
+            subtotalPriceSet { presentmentMoney { amount currencyCode } }
+            totalPriceSet { presentmentMoney { amount currencyCode } }
           }
-          userErrors {
-            field
-            message
-          }
+          userErrors { field message }
         }
       }
     `;
 
-    console.log("50% deposit draft order request started", {
-      storeDomain,
-      apiVersion,
-      hasClientCredentials: hasClientCredentialsConfigured(),
-      hasStaticToken: Boolean(process.env.SHOPIFY_ADMIN_ACCESS_TOKEN),
-      quantity,
-      customizationPriceCents,
-      fullOrderTotalCents,
-      depositAmountCents: requestedCheckoutTotalCents,
-      remainingBalanceCents,
-      currencyCode,
-      allowedOrigins: Array.from(allowedOrigins),
-    });
+    const note = [
+      "50% Murphy Bed deposit checkout created; payment is not confirmed until Shopify marks the order paid.",
+      `Full configured order total: ${formatMoney(verified.fullOrderTotalCents, currencyCode)}.`,
+      `Due at this checkout: ${formatMoney(expectedDepositCents, currencyCode)}.`,
+      `Remaining 50% due after professional installation: ${formatMoney(expectedRemainingCents, currencyCode)}.`,
+      "No automatic second charge or invoice is scheduled by this backend. Island Murphy Beds will collect the remaining balance after professional installation.",
+    ].join(" ");
 
-    const response = await shopifyGraphQLRequest({
-      storeDomain,
-      apiVersion,
+    const operation = await executeShopifyOperation<any>({
       query: mutation,
       variables: {
         input: {
           lineItems,
           presentmentCurrencyCode: currencyCode,
-          note: noteParts.join(" "),
+          note,
+          customAttributes: getCustomAttributes({
+            "Payment Plan": "50% deposit online / remaining 50% due after professional installation",
+            "Full Configured Order Total": formatMoney(verified.fullOrderTotalCents, currencyCode),
+            "50% Deposit Due at Checkout": formatMoney(expectedDepositCents, currencyCode),
+            "Remaining Balance Due After Professional Installation": formatMoney(expectedRemainingCents, currencyCode),
+            "Pricing Verification": "Server verified from Shopify variant and selected options",
+            "Pricing Schema": PRICING_SCHEMA_VERSION,
+          }),
           tags: [
             "murphy-bed",
-            "50-percent-deposit",
-            "deposit-checkout",
-            "balance-outstanding",
+            "50-percent-deposit-checkout",
+            "remaining-50-after-installation",
+            "balance-due-after-installation",
+            "server-price-verified",
           ],
         },
       },
+      operationPath: ["draftOrderCreate"],
     });
 
-    const { status, json, authMode } = response;
-
-    if (status >= 400) {
-      console.error("Shopify GraphQL HTTP error", { status, json });
-
-      const topErrors = Array.isArray(json?.errors)
-        ? json.errors.map((error: any) => error?.message || "Unknown GraphQL error")
-        : [`Shopify request failed with status ${status}`];
-
-      return jsonWithCors(
-        req,
-        { ok: false, errors: topErrors, auth_mode: authMode },
-        500
-      );
+    const draftOrder = operation.operationResult?.draftOrder;
+    if (!draftOrder?.invoiceUrl) {
+      throw new Error("Draft order created but Shopify did not return an invoice URL");
     }
 
-    if (Array.isArray(json?.errors) && json.errors.length > 0) {
-      console.error("Shopify GraphQL top-level errors", json.errors);
-
-      return jsonWithCors(
-        req,
-        {
-          ok: false,
-          errors: json.errors.map(
-            (error: any) => error?.message || "Unknown GraphQL error"
-          ),
-          auth_mode: authMode,
-        },
-        500
-      );
-    }
-
-    const result = json?.data?.draftOrderCreate;
-    const userErrors = Array.isArray(result?.userErrors) ? result.userErrors : [];
-
-    if (userErrors.length > 0) {
-      return jsonWithCors(
-        req,
-        {
-          ok: false,
-          errors: userErrors.map(
-            (error: any) => error?.message || "Unknown user error"
-          ),
-          fields: userErrors.map((error: any) => error?.field || []),
-          auth_mode: authMode,
-        },
-        400
-      );
-    }
-
-    const draftOrder = result?.draftOrder;
-    const invoiceUrl = draftOrder?.invoiceUrl;
-
-    if (!invoiceUrl) {
-      console.error("Draft order created but invoiceUrl missing", json);
-
-      return jsonWithCors(
-        req,
-        {
-          ok: false,
-          errors: ["Draft order created but invoice URL was not returned"],
-          auth_mode: authMode,
-        },
-        500
-      );
-    }
-
-    return jsonWithCors(
-      req,
-      {
-        ok: true,
-        invoice_url: invoiceUrl,
-        draft_order_id: draftOrder?.id || null,
-        checkout_subtotal:
-          draftOrder?.subtotalPriceSet?.presentmentMoney?.amount || null,
-        checkout_total: draftOrder?.totalPriceSet?.presentmentMoney?.amount || null,
-        currency_code:
-          draftOrder?.totalPriceSet?.presentmentMoney?.currencyCode || currencyCode,
-        full_order_total_cents: fullOrderTotalCents || null,
-        deposit_amount_cents: requestedCheckoutTotalCents,
-        remaining_balance_cents: remainingBalanceCents || null,
-        auth_mode: authMode,
-      },
-      200
-    );
+    return jsonWithCors(req, {
+      ok: true,
+      invoice_url: draftOrder.invoiceUrl,
+      draft_order_id: draftOrder.id,
+      checkout_subtotal: draftOrder.subtotalPriceSet?.presentmentMoney?.amount || null,
+      checkout_total: draftOrder.totalPriceSet?.presentmentMoney?.amount || null,
+      currency_code: draftOrder.totalPriceSet?.presentmentMoney?.currencyCode || currencyCode,
+      full_order_total_cents: verified.fullOrderTotalCents,
+      deposit_amount_cents: expectedDepositCents,
+      remaining_balance_cents: expectedRemainingCents,
+      manual_balance_billing: true,
+      payment_confirmed: false,
+      price_verified: true,
+      pricing_schema_version: PRICING_SCHEMA_VERSION,
+      auth_mode: authMode || operation.authMode,
+    });
   } catch (error: any) {
-    console.error("Runtime Error:", error?.message || error);
-
+    console.error("Create verified 50% deposit draft order error", error);
     return jsonWithCors(
       req,
-      {
-        ok: false,
-        errors: [error?.message || "Internal Server Error"],
-      },
+      { ok: false, errors: [error?.message || "Internal Server Error"] },
       500
     );
   }
