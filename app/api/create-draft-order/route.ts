@@ -1,3 +1,7 @@
+
+
+
+
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export const runtime = "nodejs";
 
@@ -191,7 +195,7 @@ const raw = String(id).trim();
 if (!raw) return "";
 return raw.startsWith("gid://shopify/ProductVariant/")
 ? raw
-: `gid://shopify/ProductVariant/${raw}`;
+: gid://shopify/ProductVariant/${raw};
 }
 
 function getCustomAttributes(properties: Record<string, unknown> = {}) {
@@ -204,39 +208,41 @@ value: stringifyPropertyValue(value),
 function getCheckoutCustomAttributes(params: {
 properties: Record<string, unknown>;
 fullOrderTotalCents: number;
+depositAmountCents: number;
+remainingBalanceCents: number;
 currencyCode: string;
 }) {
-const { properties, fullOrderTotalCents, currencyCode } = params;
-const rows: Array<[string, string]> = [];
+const { properties, fullOrderTotalCents, depositAmountCents, remainingBalanceCents, currencyCode } = params;
 
-const isVisibleValue = (value: string) =>
-  Boolean(value) &&
-  !/^not selected$/i.test(value) &&
-  !/^not applicable$/i.test(value) &&
-  !/^standard$/i.test(value);
+const rows: Array<[string, string]> = [
+["PAYMENT PLAN", "50% deposit due today; remaining 50% due after professional installation"],
+["FULL ORDER TOTAL", formatMoney(fullOrderTotalCents, currencyCode)],
+["DUE TODAY — 50% DEPOSIT", formatMoney(depositAmountCents, currencyCode)],
+["REMAINING 50% — DUE AFTER PROFESSIONAL INSTALLATION", formatMoney(remainingBalanceCents, currencyCode)],
+["NEXT STEP", "After professional installation is completed, our team will contact you to collect the remaining 50%. No automatic charge will be made."],
+];
 
-const add = (label: string, value: string) => {
-  if (isVisibleValue(value)) rows.push([label, value]);
-};
+const configurationKeys = [
+"Orientation",
+"Size",
+"Finish",
+"Stain",
+"Benjamin Moore Paint Colour",
+"Cabinet Size",
+"Left Cabinet",
+"Right Cabinet",
+"Crown",
+"Lights",
+"Door Style",
+"Mattress",
+"Customization Breakdown",
+];
 
-add("Size", propertyValue(properties, "Size"));
+for (const key of configurationKeys) {
+const value = propertyValue(properties, key);
+if (value) rows.push([key, value]);
+}
 
-const paint = propertyValue(properties, "Benjamin Moore Paint Colour");
-const stain = propertyValue(properties, "Stain");
-const finish = propertyValue(properties, "Finish");
-if (isVisibleValue(paint)) add("Benjamin Moore Paint Colour", paint);
-else if (isVisibleValue(stain)) add("Stain", stain);
-else add("Finish", finish);
-
-add("Crown", propertyValue(properties, "Crown"));
-add("Cabinet Size", propertyValue(properties, "Cabinet Size"));
-add("Left Cabinet", propertyValue(properties, "Left Cabinet"));
-add("Right Cabinet", propertyValue(properties, "Right Cabinet"));
-add("Lighting", propertyValue(properties, "Lights") || propertyValue(properties, "Lighting"));
-add("Door Style", propertyValue(properties, "Door Style"));
-add("Mattress", propertyValue(properties, "Mattress"));
-
-rows.push(["Full Configured Order Total", formatMoney(fullOrderTotalCents, currencyCode)]);
 return rows.map(([key, value]) => ({ key, value }));
 }
 
@@ -245,7 +251,7 @@ return { amount: (cents / 100).toFixed(2), currencyCode };
 }
 
 function formatMoney(cents: number, currencyCode: string) {
-return `${(cents / 100).toFixed(2)} ${currencyCode}`;
+return ${(cents / 100).toFixed(2)} ${currencyCode};
 }
 
 function decimalMoneyToCents(value: unknown) {
@@ -342,7 +348,7 @@ const aliases: Record<string, "no door" | "base door" | "two drawers" | "3 drawe
 "three drawers": "3 drawers",
 };
 const option = aliases[name];
-if (!option) throw new Error(`Unsupported ${side} cabinet option`);
+if (!option) throw new Error(Unsupported ${side} cabinet option);
 return cabinetPriceTable(rules.collectionKey)[size][option];
 }
 
@@ -515,8 +521,7 @@ fullOrderTotalCents,
 }
 
 async function fetchVariantPricing(variantId: string) {
-const query = `
-    query VariantPricing($id: ID!) {
+const query =     query VariantPricing($id: ID!) {
       productVariant(id: $id) {
         id
         price
@@ -528,7 +533,7 @@ const query = `
         }
       }
     }
-  `;
+ ;
 
 const operation = await executeShopifyOperation<any>({
 query,
@@ -667,6 +672,8 @@ const lineItems = [
     customAttributes: getCheckoutCustomAttributes({
       properties: verifiedProperties,
       fullOrderTotalCents: verified.fullOrderTotalCents,
+      depositAmountCents: expectedDepositCents,
+      remainingBalanceCents: expectedRemainingCents,
       currencyCode,
     }),
   },
@@ -701,7 +708,14 @@ const operation = await executeShopifyOperation<any>({
       lineItems,
       presentmentCurrencyCode: currencyCode,
       note,
-      customAttributes: [],
+      customAttributes: getCustomAttributes({
+        "Payment Plan": "50% deposit online / remaining 50% due after professional installation",
+        "Full Configured Order Total": formatMoney(verified.fullOrderTotalCents, currencyCode),
+        "50% Deposit Due at Checkout": formatMoney(expectedDepositCents, currencyCode),
+        "Remaining Balance Due After Professional Installation": formatMoney(expectedRemainingCents, currencyCode),
+        "Pricing Verification": "Server verified from Shopify variant and selected options",
+        "Pricing Schema": PRICING_SCHEMA_VERSION,
+      }),
       tags: [
         "murphy-bed",
         "50-percent-deposit-checkout",
@@ -745,6 +759,7 @@ req,
 );
 }
 }
+
 
 
 
